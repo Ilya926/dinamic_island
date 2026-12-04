@@ -6,12 +6,17 @@ on:
 jobs:
   build:
     runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: dynamic-island
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: dynamic-island
       - run: cargo build --release
       - uses: actions/upload-artifact@v4
         with:
           name: DynamicIsland-exe
-          path: target/release/dynamic-island.exe
+          path: dynamic-island/target/release/dynamic-island.exe
