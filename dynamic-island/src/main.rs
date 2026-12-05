@@ -4,6 +4,7 @@ mod app;
 mod music;
 mod notifications;
 mod settings;
+mod sys;
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {

@@ -7,20 +7,25 @@ use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::{Duration, SystemTime};
 
+/// Маленькая аватарка отправителя (RGBA 64×64 = 16 КБ).
+#[derive(Clone)]
+pub struct Avatar {
+    pub w: usize,
+    pub h: usize,
+    pub rgba: Vec<u8>,
+}
+
 #[derive(Clone)]
 pub struct Toast {
     pub app_id: String,
     pub app: String,
     pub title: String,
     pub body: String,
+    pub avatar: Option<Avatar>,
 }
 
 fn db_dir() -> Option<PathBuf> {
-    dirs::data_local_dir().map(|d| {
-        d.join("Microsoft")
-            .join("Windows")
-            .join("Notifications")
-    })
+    dirs::data_local_dir().map(|d| d.join("Microsoft").join("Windows").join("Notifications"))
 }
 
 /// File::open в Rust открывает файл с FILE_SHARE_READ|WRITE|DELETE,
@@ -85,6 +90,117 @@ fn friendly(id: &str) -> String {
         s.to_string()
     }
 }
+
+// ------------------------------------------------------------------ аватарки
+
+fn attr(tag: &str, name: &str) -> Option<String> {
+    for q in ['"', '\''] {
+        let pat = format!(" {}={}", name, q);
+        if let Some(i) = tag.find(&pat) {
+            let v = &tag[i + pat.len()..];
+            let end = v.find(q)?;
+            return Some(unescape(&v[..end]));
+        }
+    }
+    None
+}
+
+/// Ищет картинку отправителя в XML тоста: сначала appLogoOverride, потом любую не-hero.
+fn extract_image_src(xml: &str) -> Option<String> {
+    let mut fallback: Option<String> = None;
+    let mut rest = xml;
+    while let Some(i) = rest.find("<image") {
+        let after = &rest[i + 6..];
+        let Some(gt) = after.find('>') else { break };
+        let tag = &after[..gt];
+        rest = &after[gt + 1..];
+        let Some(src) = attr(tag, "src") else { continue };
+        let placement = attr(tag, "placement").unwrap_or_default();
+        if placement == "appLogoOverride" {
+            return Some(src);
+        }
+        if placement != "hero" && fallback.is_none() {
+            fallback = Some(src);
+        }
+    }
+    fallback
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(h) = std::str::from_utf8(&b[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(h, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn resolve_path(src: &str, app_id: &str) -> Option<PathBuf> {
+    let s = src.trim();
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("file:///") {
+        return Some(PathBuf::from(percent_decode(&s[8..])));
+    }
+    if lower.starts_with("file://") {
+        return Some(PathBuf::from(percent_decode(&s[7..])));
+    }
+    let is_local = lower.starts_with("ms-appdata:///local/");
+    let is_temp = lower.starts_with("ms-appdata:///temp/");
+    if is_local || is_temp {
+        let rest = if is_local { &s[20..] } else { &s[19..] };
+        let pkg = app_id.split('!').next()?;
+        if !pkg.contains('_') {
+            return None;
+        }
+        let base = dirs::data_local_dir()?
+            .join("Packages")
+            .join(pkg)
+            .join(if is_local { "LocalState" } else { "TempState" });
+        return Some(base.join(percent_decode(rest).replace('/', "\\")));
+    }
+    let b = s.as_bytes();
+    if b.len() > 2 && b[1] == b':' {
+        return Some(PathBuf::from(s));
+    }
+    None
+}
+
+fn load_avatar(xml: &str, app_id: &str) -> Option<Avatar> {
+    let src = extract_image_src(xml)?;
+    let path = resolve_path(&src, app_id)?;
+    // файл может появиться с небольшой задержкой
+    for _ in 0..5 {
+        if let Ok(bytes) = fs::read(&path) {
+            if bytes.len() > 6_000_000 {
+                return None;
+            }
+            let img = image::load_from_memory(&bytes).ok()?;
+            let img = img
+                .resize_to_fill(64, 64, image::imageops::FilterType::Triangle)
+                .to_rgba8();
+            return Some(Avatar {
+                w: 64,
+                h: 64,
+                rgba: img.into_raw(),
+            });
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+    None
+}
+
+// ------------------------------------------------------------------ поток
 
 pub fn spawn(tx: Sender<Toast>, ctx: egui::Context) {
     thread::spawn(move || {
@@ -158,11 +274,13 @@ pub fn spawn(tx: Sender<Toast>, ctx: egui::Context) {
                                         continue;
                                     }
                                     let app_id = app_id.unwrap_or_default();
+                                    let avatar = load_avatar(&xml, &app_id);
                                     let toast = Toast {
                                         app: friendly(&app_id),
                                         app_id,
                                         title: texts[0].clone(),
                                         body: texts[1..].join(" · "),
+                                        avatar,
                                     };
                                     let _ = tx.send(toast);
                                     ctx.request_repaint();
