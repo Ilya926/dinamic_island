@@ -1,0 +1,1 @@
+Dynamic Island на windows
